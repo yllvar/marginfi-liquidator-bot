@@ -100,7 +100,8 @@ pub async fn rpc_simulate_transaction(tx_b64: &str) -> Result<serde_json::Value>
         ]
     });
 
-    tracing::debug!("simulate body: {} (tx len: {})", serde_json::to_string(&body).unwrap(), tx_b64.len());
+    let body_str = serde_json::to_string(&body).unwrap();
+    tracing::debug!("simulate request body (first 200 chars): {} (tx len: {})", &body_str[..std::cmp::min(200, body_str.len())], tx_b64.len());
 
     let resp: serde_json::Value = client
         .post(config::helius_rpc_url())

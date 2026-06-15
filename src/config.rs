@@ -49,7 +49,7 @@ pub const RPC_TIMEOUT_SECS: u64 = 30;
 pub const SUBMIT_COOLDOWN_MS: u64 = 1000;
 
 /// Minimum liquidation value in USD. Skip positions below this threshold.
-pub const MIN_LIQUIDATION_VALUE_USD: f64 = 50.0;
+pub const MIN_LIQUIDATION_VALUE_USD: f64 = 1.0;
 
 /// Global dry-run flag. Set by `--dry-run` CLI arg at startup.
 pub static DRY_RUN: AtomicBool = AtomicBool::new(false);
