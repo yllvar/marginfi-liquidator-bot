@@ -33,6 +33,7 @@ pub async fn send_transaction_jito(tx_b64: String) -> Result<String> {
 /// Submit an atomic bundle of transactions via Jito Block Engine.
 /// Uses the `/api/v1/bundles` endpoint. All txs in the bundle execute atomically
 /// in sequence within a single block. Supports v0 transactions with ALTs.
+#[allow(dead_code)]
 pub async fn send_bundle_via_jito(txs: Vec<String>) -> Result<String> {
     let client = config::rpc_client();
 

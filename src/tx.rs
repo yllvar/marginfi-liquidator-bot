@@ -139,6 +139,7 @@ pub fn build_cu_limit_ix(units: u32) -> LiquidationIx {
 
 /// Build a `setComputeUnitPrice` instruction.
 /// `price` — priority fee in microlamports per CU (e.g. 10_000 = 0.00001 SOL per 1M CU).
+#[allow(dead_code)]
 pub fn build_cu_price_ix(price: u64) -> LiquidationIx {
     let mut data = Vec::with_capacity(12);
     data.extend_from_slice(&3u32.to_le_bytes()); // SetComputeUnitPrice variant index
