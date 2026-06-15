@@ -107,6 +107,9 @@ pub const JUPITER_SLIPPAGE_BPS: u16 = 100; // 1% slippage
 /// Jito tip in SOL (Normal tier).
 pub const JITO_TIP_SOL: f64 = 0.012;
 
+/// Jito Block Engine bundle endpoint.
+pub const JITO_BUNDLE_URL: &str = "https://mainnet.block-engine.jito.wtf/api/v1/bundles";
+
 /// Parse a base58 pubkey string into a 32-byte array.
 pub fn pubkey_from_b58(s: &str) -> anyhow::Result<[u8; 32]> {
     let bytes = bs58::decode(s).into_vec()?;

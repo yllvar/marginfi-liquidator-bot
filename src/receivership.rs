@@ -30,6 +30,32 @@ pub async fn send_transaction_jito(tx_b64: String) -> Result<String> {
     Err(anyhow::anyhow!("Jito: no result in response"))
 }
 
+/// Submit an atomic bundle of transactions via Jito Block Engine.
+/// Uses the `/api/v1/bundles` endpoint. All txs in the bundle execute atomically
+/// in sequence within a single block. Supports v0 transactions with ALTs.
+pub async fn send_bundle_via_jito(txs: Vec<String>) -> Result<String> {
+    let client = config::rpc_client();
+
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "sendBundle",
+        "params": [txs]
+    });
+
+    let resp = client.post(config::JITO_BUNDLE_URL).json(&body).send().await?;
+    let json: serde_json::Value = resp.json().await?;
+
+    if let Some(err) = json.get("error") {
+        return Err(anyhow::anyhow!("Jito bundle error: {}", err));
+    }
+    if let Some(id) = json["result"].as_str() {
+        tracing::info!("Submitted Jito bundle: {} ({} txs)", id, txs.len());
+        return Ok(id.to_string());
+    }
+    Err(anyhow::anyhow!("Jito bundle: no result in response"))
+}
+
 /// Submit a transaction to the Solana RPC (standard sendTransaction).
 /// Tries Helius first, falls back to public Solana RPC.
 pub async fn send_transaction_to_rpc(tx_b64: String) -> Result<String> {

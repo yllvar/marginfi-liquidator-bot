@@ -40,8 +40,8 @@ pub async fn get_swap_instructions(
     let body = json!({
         "quoteResponse": quote_response,
         "userPublicKey": user_pubkey,
-        "wrapAndUnwrapSol": true,
-        "dynamicComputeUnitLimit": true,
+        "wrapAndUnwrapSol": false,
+        "dynamicComputeUnitLimit": false,
         "prioritizationFeeLamports": 0,
     });
 
