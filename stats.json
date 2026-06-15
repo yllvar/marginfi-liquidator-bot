@@ -1,0 +1,23 @@
+{
+  "total_detections": 0,
+  "exact_count": 0,
+  "estimated_count": 0,
+  "total_won": 0,
+  "total_lost": 0,
+  "total_profitable": 0,
+  "total_unprofitable": 0,
+  "win_rate": 0.0,
+  "total_profit_usd": 0.0,
+  "total_costs_usd": 0.0,
+  "avg_profit_usd": 0.0,
+  "max_profit_usd": 0.0,
+  "total_tip_cost_sol": 0.0,
+  "total_tip_cost_usd": 0.0,
+  "net_position_usd": 0.0,
+  "expected_value_per_detection": 0.0,
+  "total_bets_placed": 0,
+  "bucket_breakdown": [],
+  "hourly_breakdown": [],
+  "last_detection_time": "",
+  "run_duration_hours": 0.0
+}
