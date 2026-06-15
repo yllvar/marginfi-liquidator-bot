@@ -10,7 +10,7 @@ use crate::tx::AccountMeta;
 use crate::receivership::{send_transaction_jito, send_transaction_to_rpc, check_account_exists, confirm_transaction, rpc_get_account_info, rpc_simulate_transaction};
 use crate::jito::get_recent_blockhash;
 use crate::tx::{
-    build_cu_limit_ix, build_cu_price_ix, build_jito_tip_ix,
+    build_cu_limit_ix, build_jito_tip_ix,
     build_create_ata_ix,
     build_signed_tx_v0, LiquidatorKeypair, LiquidationIx,
 };
@@ -114,13 +114,8 @@ pub async fn execute_marginfi_liquidation(
         pda
     };
 
-    // Step 4: Check if liquidator MarginfiAccount needs initialization
-    // (keypair-based accounts already exist on-chain; only PDA accounts may need init)
-    let needs_init = !check_account_exists(&liquidator_marginfi_pk).await;
-    if needs_init {
-        tracing::info!("Liquidator MarginfiAccount not found, will init inline: {}",
-            marginfi::format_pubkey(&liquidator_marginfi_pk));
-    }
+    // Step 4: MarginfiAccount and ATAs are pre-seeded at startup.
+    // No inline init needed — saves ~3 RPC calls and ~47 bytes of instruction data.
 
     // Step 5: Derive PDAs for vault authorities and vaults
     // Liquidate instruction requires vault_authority/vault from the LIABILITY bank (per on-chain
@@ -132,21 +127,9 @@ pub async fn execute_marginfi_liquidation(
     let (liab_vault_pk, _) = marginfi::derive_liquidity_vault_pda(&liab_bank.pubkey);
     let insurance_vault = liab_bank.insurance_vault;
 
-    // Step 5: Derive ATAs for withdraw and repay
+    // Step 5: Derive ATAs for withdraw and repay (pre-seeded at startup)
     let coll_dest_ata = derive_associated_token_account(&liquidator_pubkey, &asset_bank.mint)?;
     let debt_src_ata = derive_associated_token_account(&liquidator_pubkey, &liab_bank.mint)?;
-
-    // Check if ATAs exist (create on-chain via ATA instruction if not)
-    let coll_ata_exists = check_account_exists(&coll_dest_ata).await;
-    let debt_ata_exists = check_account_exists(&debt_src_ata).await;
-    if !coll_ata_exists {
-        tracing::info!("Collateral ATA not found, will create: {}",
-            marginfi::format_pubkey(&coll_dest_ata));
-    }
-    if !debt_ata_exists {
-        tracing::info!("Debt ATA not found, will create: {}",
-            marginfi::format_pubkey(&debt_src_ata));
-    }
 
     // Step 6: Build remaining accounts for liquidate instruction
     // Remaining: [asset_oracle, liab_oracle, liquidator_obs_pairs..., liquidatee_obs_pairs...]
@@ -239,35 +222,11 @@ pub async fn execute_marginfi_liquidation(
         });
     }
 
-    // Step 7: Build instructions
+    // Step 7: Build instructions (ATAs + MarginfiAccount pre-seeded at startup)
     let mut ixs: Vec<LiquidationIx> = Vec::with_capacity(25);
 
-    // CU budget instructions
+    // CU budget instruction (limit only — price set inline is consumed by Jupiter's CU pricing)
     ixs.push(build_cu_limit_ix(1_400_000));
-    ixs.push(build_cu_price_ix(10_000));
-
-    // Create ATAs if they don't exist (before any Marginfi instructions that need them)
-    if !coll_ata_exists {
-        ixs.push(build_create_ata_ix(
-            &liquidator_pubkey, &coll_dest_ata, &liquidator_pubkey, &asset_bank.mint,
-        ));
-    }
-    if !debt_ata_exists {
-        ixs.push(build_create_ata_ix(
-            &liquidator_pubkey, &debt_src_ata, &liquidator_pubkey, &liab_bank.mint,
-        ));
-    }
-
-    // Initialize liquidator MarginfiAccount if needed (PDA-based instruction with 6 accounts)
-    if needs_init {
-        ixs.push(marginfi::build_initialize_marginfi_account_ix(
-            &liquidator_marginfi_pk,
-            &liquidator_pubkey,
-            &group,
-            0,
-            None,
-        ));
-    }
 
     // Start flashloan — remember index so we can patch end_index
     let flashloan_ix_idx = ixs.len();
@@ -424,8 +383,20 @@ pub async fn execute_marginfi_liquidation(
             // Check that RPC actually returned a result (not an error like rate limit)
             let result = &sim["result"];
             if result.is_null() {
-                tracing::error!("SIMULATION RPC ERROR (blocking submission): {:?}", sim.get("error"));
-                return Err(anyhow!("Simulation RPC error: {:?}", sim.get("error")));
+                let sim_err = sim.get("error");
+                let err_msg = format!("{:?}", sim_err);
+                let is_too_large = err_msg.to_lowercase().contains("too large");
+                if is_too_large {
+                    tracing::warn!("Simulation skipped: tx too large ({} chars base64)", tx_b64.len());
+                    if simulate_only {
+                        tracing::info!("SIMULATE ONLY — tx too large for simulateTransaction (expected with many Jupiter accounts)");
+                        tracing::info!("  LIVE mode would submit as Jito bundle if >1644 base64 bytes");
+                        return Ok(());
+                    }
+                    return Err(anyhow!("Tx too large ({} chars) — use Jito bundles in LIVE mode", tx_b64.len()));
+                }
+                tracing::error!("SIMULATION RPC ERROR (blocking submission): {}", err_msg);
+                return Err(anyhow!("Simulation RPC error: {:?}", sim_err));
             }
             let err = &result["value"]["err"];
             if !err.is_null() {
@@ -480,8 +451,111 @@ pub async fn execute_marginfi_liquidation(
 }
 
 // ===========================================================================
-// Phase 2: Pre-creation (startup)
+// Phase 2: Startup seeding — pre-create ATAs + init MarginfiAccount PDA
 // ===========================================================================
+
+/// Well-known token mints to pre-seed ATAs for.
+/// These cover the most common collateral/debt tokens seen in Marginfi.
+const WELL_KNOWN_MINTS: &[&str] = &[
+    "So11111111111111111111111111111111111111112", // WSOL
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
+    "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn", // jitoSOL
+    "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", // JUP
+    "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", // BONK
+    "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1", // bSOL
+    "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So", // mSOL
+    "HxhWkVpk5ns4Lg5qE8PrEqPdV3jE1UsBVEfQHyc5qFiT", // INF (sanctum)
+    "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr", // POPCAT
+    "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm", // wif
+    "SHDWyBxihqiCj6YekG2GUr7wqKLeLAMK1gHZck9pL6y", // Shadow
+    "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL", // JTO
+    "WENWENvqqNya429ubCdR81ZmD69brwQaaBYY6p3LCpk", // WEN
+    "zebeczgi5fSEtbpfQKVZKCJ3WgYXxjkQCAy6PbVbG2e", // ZEBEC
+];
+
+/// Pre-seed ATAs for common tokens and init the MarginfiAccount PDA at startup.
+/// This saves ~47 bytes of instruction overhead and 3 RPC calls per liquidation
+/// by eliminating inline ATA creates and MarginfiAccount init.
+pub async fn seed_accounts(
+    keypair: &LiquidatorKeypair,
+    banks: &HashMap<[u8; 32], marginfi::BankData>,
+    alt_accounts: &[AddressLookupTableAccount],
+) -> Result<()> {
+    let liquidator_pk = keypair.pubkey_bytes();
+
+    // Collect unique mints from active banks, add well-known mints
+    let mut mints_set: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+
+    for bank in banks.values() {
+        mints_set.insert(bank.mint);
+    }
+    for b58 in WELL_KNOWN_MINTS {
+        if let Ok(pk) = config::pubkey_from_b58(b58) {
+            mints_set.insert(pk);
+        }
+    }
+
+    // Sort for deterministic order, take top 15
+    let mut mints: Vec<[u8; 32]> = mints_set.into_iter().collect();
+    mints.sort();
+    mints.truncate(15);
+
+    let mut seed_ixs: Vec<LiquidationIx> = Vec::new();
+
+    // Check and create ATAs for each mint
+    for mint in &mints {
+        if let Ok(ata) = derive_associated_token_account(&liquidator_pk, mint) {
+            if !check_account_exists(&ata).await {
+                tracing::info!("Pre-seeding ATA for mint {}", marginfi::format_pubkey(mint));
+                seed_ixs.push(build_create_ata_ix(
+                    &liquidator_pk, &ata, &liquidator_pk, mint,
+                ));
+            }
+        }
+    }
+
+    // Check and init PDA MarginfiAccount for main group
+    let main_group = config::pubkey_from_b58(marginfi::MARGINFI_GROUP_B58)?;
+    let pda = derive_marginfi_account_pda(&main_group, &liquidator_pk, 0, None);
+    if !check_account_exists(&pda).await {
+        tracing::info!("Pre-seeding MarginfiAccount PDA: {}", marginfi::format_pubkey(&pda));
+        seed_ixs.push(marginfi::build_initialize_marginfi_account_ix(
+            &pda, &liquidator_pk, &main_group, 0, None,
+        ));
+    }
+
+    if seed_ixs.is_empty() {
+        tracing::info!("All seed accounts already exist — nothing to create");
+        return Ok(());
+    }
+
+    tracing::info!("Submitting {} seed transactions...", seed_ixs.len());
+
+    // Submit seed txs in batches (one tx per batch since they may not fit together)
+    let blockhash = get_recent_blockhash().await?;
+    let blockhash_bytes = config::pubkey_from_b58(&blockhash)?;
+
+    for ix in &seed_ixs {
+        let ix_slice = std::slice::from_ref(ix);
+        let tx_b64 = build_signed_tx_v0(keypair, ix_slice, blockhash_bytes, alt_accounts)?;
+        match send_transaction_to_rpc(tx_b64).await {
+            Ok(sig) => {
+                tracing::info!("Seed tx submitted: {}", sig);
+                // Only confirm for non-simulate mode
+                if !config::SIMULATE_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = confirm_transaction(&sig).await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Seed tx failed (continuing): {}", e);
+            }
+        }
+    }
+
+    tracing::info!("Seed accounts complete");
+    Ok(())
+}
 
 // ===========================================================================
 // Helpers

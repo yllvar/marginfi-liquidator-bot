@@ -290,6 +290,17 @@ async fn main() -> Result<()> {
     let alt_accounts = alt_manager.get_alts();
     tracing::info!("Loaded {} ALTs for versioned transactions", alt_accounts.len());
 
+    // Pre-seed ATAs + MarginfiAccount PDA at startup
+    // (reduces tx size by ~47 bytes and saves 3 RPC calls per liquidation)
+    if let Some(ref kp) = keypair {
+        let banks_guard = banks.read().unwrap();
+        if let Err(e) = marginfi_flashloan::seed_accounts(kp, &banks_guard, &alt_accounts).await {
+            tracing::warn!("Seed accounts failed (continuing): {}", e);
+        }
+    } else {
+        tracing::warn!("Skipping seed: no keypair available");
+    }
+
     async fn process_one(
         info: &MarginfiAccountInfo,
         source: &str,
