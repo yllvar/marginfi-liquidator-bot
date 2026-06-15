@@ -191,8 +191,6 @@ async fn main() -> Result<()> {
     }
     if args.simulate_only || std::env::var("SIMULATE_ONLY").map(|v| v == "true").unwrap_or(false) {
         config::SIMULATE_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
-        // simulate_only implies dry-run (never submits)
-        config::DRY_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     tracing_subscriber::fmt()
