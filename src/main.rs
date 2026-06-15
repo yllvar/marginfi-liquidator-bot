@@ -336,6 +336,7 @@ async fn main() -> Result<()> {
                 Ok(_) => {
                     tracing::info!("LIQUIDATION SUBMITTED for {}", pk_b58);
                     dedup.mark_success(&info.pubkey);
+                    marginfi_flashloan::invalidate_liquidator_cache();
                 }
                 Err(e) => {
                     if marginfi_flashloan::is_recoverable(&e) {

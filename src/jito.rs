@@ -1,11 +1,31 @@
 use anyhow::{anyhow, Result};
 use serde_json::json;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::config;
 
+static BLOCKHASH_CACHE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// Fetch a recent blockhash (cached for 30s to avoid RPC overhead).
+/// Valid blockhashes last ~60s, so 30s cache gives a safety margin.
+pub async fn get_cached_blockhash() -> Result<String> {
+    {
+        let cache = BLOCKHASH_CACHE.lock().unwrap();
+        if let Some((bh, ts)) = cache.as_ref() {
+            if ts.elapsed() < Duration::from_secs(30) {
+                return Ok(bh.clone());
+            }
+        }
+    }
+    let bh = get_recent_blockhash().await?;
+    let mut cache = BLOCKHASH_CACHE.lock().unwrap();
+    *cache = Some((bh.clone(), Instant::now()));
+    Ok(bh)
+}
+
 /// Fetch a recent blockhash from Helius (fallback to public RPC).
-pub async fn get_recent_blockhash() -> Result<String> {
+async fn get_recent_blockhash() -> Result<String> {
     let client = config::rpc_client();
     let body = json!({
         "jsonrpc": "2.0",

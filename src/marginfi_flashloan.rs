@@ -8,7 +8,7 @@ use crate::jupiter;
 use crate::marginfi::{self, BankData, MarginfiAccountData};
 use crate::tx::AccountMeta;
 use crate::receivership::{send_transaction_jito, send_transaction_to_rpc, check_account_exists, confirm_transaction, rpc_get_account_info, rpc_simulate_transaction};
-use crate::jito::get_recent_blockhash;
+use crate::jito::get_cached_blockhash;
 use crate::tx::{
     build_cu_limit_ix, build_jito_tip_ix,
     build_create_ata_ix,
@@ -38,6 +38,35 @@ async fn acquire_rate_limit() {
         }
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
     }
+}
+
+// ===========================================================================
+// Liquidator account cache (avoids 1 RPC call per pipeline)
+// ===========================================================================
+
+static LIQUIDATOR_ACCOUNT_CACHE: std::sync::Mutex<Option<(Vec<[u8; 32]>, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// Get the liquidator's active bank pubkeys (cached, 60s TTL, invalidated after liquidation).
+fn get_cached_liquidator_banks() -> Option<Vec<[u8; 32]>> {
+    let cache = LIQUIDATOR_ACCOUNT_CACHE.lock().unwrap();
+    if let Some((banks, ts)) = cache.as_ref() {
+        if ts.elapsed() < std::time::Duration::from_secs(60) {
+            return Some(banks.clone());
+        }
+    }
+    None
+}
+
+/// Invalidate the liquidator account cache after a successful liquidation
+/// (balances changed — must re-fetch).
+pub fn invalidate_liquidator_cache() {
+    LIQUIDATOR_ACCOUNT_CACHE.lock().unwrap().take();
+}
+
+/// Set the cached liquidator account data after a fresh fetch.
+fn set_cached_liquidator_banks(banks: Vec<[u8; 32]>) {
+    LIQUIDATOR_ACCOUNT_CACHE.lock().unwrap().replace((banks, std::time::Instant::now()));
 }
 
 // ===========================================================================
@@ -136,10 +165,20 @@ pub async fn execute_marginfi_liquidation(
     let mut remaining: Vec<AccountMeta> = Vec::with_capacity(20);
 
     // Discovery: collect observation pairs for the liquidator's active balances
+    // Uses a cached copy (60s TTL) to avoid an RPC call on every pipeline.
+    // Invalidated after successful liquidations (balances change).
     let liquidator_active_banks: Vec<[u8; 32]> = {
-        match fetch_marginfi_account(&liquidator_marginfi_pk).await {
-            Ok(data) => data.balances.iter().map(|b| b.bank_pk).collect(),
-            Err(_) => Vec::new(),
+        if let Some(cached) = get_cached_liquidator_banks() {
+            cached
+        } else {
+            match fetch_marginfi_account(&liquidator_marginfi_pk).await {
+                Ok(data) => {
+                    let banks: Vec<_> = data.balances.iter().map(|b| b.bank_pk).collect();
+                    set_cached_liquidator_banks(banks.clone());
+                    banks
+                }
+                Err(_) => Vec::new(),
+            }
         }
     };
 
@@ -308,8 +347,10 @@ pub async fn execute_marginfi_liquidation(
     );
 
     let user_pk_str = marginfi::format_pubkey(&liquidator_pubkey);
-    let (setup_ixs, swap_ix, cleanup_ixs) = jupiter::get_swap_instructions(
+    let (setup_ixs, swap_ix, cleanup_ixs) = jupiter::get_cached_swap_instructions(
         &quote,
+        &input_mint_str,
+        &output_mint_str,
         &user_pk_str,
     )
     .await?;
@@ -349,7 +390,7 @@ pub async fn execute_marginfi_liquidation(
     ixs.push(build_jito_tip_ix(&liquidator_pubkey, &tip_accounts[0], tip_lamports));
 
     // Step 8: Build and sign versioned transaction with ALTs
-    let blockhash = get_recent_blockhash().await?;
+    let blockhash = get_cached_blockhash().await?;
     let blockhash_bytes = config::pubkey_from_b58(&blockhash)?;
 
     let tx_b64 = build_signed_tx_v0(keypair, &ixs, blockhash_bytes, alt_accounts)?;
@@ -365,73 +406,39 @@ pub async fn execute_marginfi_liquidation(
         return Ok(());
     }
 
-    // Pre-submission check: verify liquidatee still exists (may have been liquidated by faster bot)
-    match rpc_get_account_info(liquidatee_pk).await {
-        Ok(resp) => {
-            if !resp["result"]["value"].is_object() {
-                return Err(anyhow!("Liquidatee account no longer exists"));
-            }
-        }
-        Err(e) => {
-            tracing::warn!("Pre-submit existence check RPC error (proceeding anyway): {}", e);
-        }
-    }
-
-    // Simulation check (costs 0 gas) — FAIL FAST instead of wasting gas on bad txs
-    match rpc_simulate_transaction(&tx_b64).await {
-        Ok(sim) => {
-            // Check that RPC actually returned a result (not an error like rate limit)
-            let result = &sim["result"];
-            if result.is_null() {
-                let sim_err = sim.get("error");
-                let err_msg = format!("{:?}", sim_err);
-                let is_too_large = err_msg.to_lowercase().contains("too large");
-                if is_too_large {
-                    tracing::warn!("Simulation skipped: tx too large ({} chars base64)", tx_b64.len());
-                    if simulate_only {
-                        tracing::info!("SIMULATE ONLY — tx too large for simulateTransaction (expected with many Jupiter accounts)");
-                        tracing::info!("  LIVE mode would submit as Jito bundle if >1644 base64 bytes");
+    // Simulation check (SIMULATE_ONLY mode only, 0 gas) — skip in LIVE mode
+    if simulate_only {
+        match rpc_simulate_transaction(&tx_b64).await {
+            Ok(sim) => {
+                let result = &sim["result"];
+                if result.is_null() {
+                    let sim_err = sim.get("error");
+                    let err_msg = format!("{:?}", sim_err);
+                    if err_msg.to_lowercase().contains("too large") {
+                        tracing::warn!("SIMULATE ONLY — tx too large ({} chars)", tx_b64.len());
                         return Ok(());
                     }
-                    return Err(anyhow!("Tx too large ({} chars) — use Jito bundles in LIVE mode", tx_b64.len()));
+                    tracing::error!("SIMULATION RPC ERROR: {}", err_msg);
+                    return Err(anyhow!("Simulation RPC error: {:?}", sim_err));
                 }
-                tracing::error!("SIMULATION RPC ERROR (blocking submission): {}", err_msg);
-                return Err(anyhow!("Simulation RPC error: {:?}", sim_err));
-            }
-            let err = &result["value"]["err"];
-            if !err.is_null() {
-                tracing::error!("SIMULATION FAILED: err={}", err);
-                if let Some(logs) = result["value"]["logs"].as_array() {
-                    for (i, log) in logs.iter().enumerate() {
-                        tracing::error!("  log[{}]: {}", i, log.as_str().unwrap_or(""));
-                    }
+                let err = &result["value"]["err"];
+                if !err.is_null() {
+                    tracing::error!("SIMULATION FAILED: err={}", err);
+                    return Err(anyhow!("Simulation failed — see logs above"));
                 }
-                if let Some(accounts) = result["value"]["accounts"].as_array() {
-                    for (i, acct) in accounts.iter().enumerate() {
-                        let exists = acct["executable"].as_bool().is_some() || acct["lamports"].as_u64().unwrap_or(0) > 0;
-                        tracing::error!("  account[{}]: exists={} executable={} lamports={} owner={}",
-                            i, exists,
-                            acct["executable"].as_bool().unwrap_or(false),
-                            acct["lamports"].as_u64().unwrap_or(0),
-                            acct["owner"].as_str().unwrap_or("none"));
-                    }
-                }
-                return Err(anyhow!("Simulation failed — see logs above"));
-            }
-            tracing::info!("Simulation OK");
-            if simulate_only {
-                tracing::info!("SIMULATE ONLY — not submitting (tx would succeed)");
+                tracing::info!("SIMULATE ONLY — simulation OK, would submit");
+                tracing::info!("  Tx base64: {} bytes, {} instructions", tx_b64.len(), ixs.len());
                 return Ok(());
             }
-        }
-        Err(e) => {
-            tracing::error!("SIMULATION RPC FAILED (blocking submission): {}", e);
-            return Err(anyhow!("Simulation RPC failed: {}", e));
+            Err(e) => {
+                tracing::error!("SIMULATION RPC FAILED: {}", e);
+                return Err(anyhow!("Simulation error: {}", e));
+            }
         }
     }
 
+    // LIVE mode — skip simulation, submit directly to Jito
     // Submit — try Jito single tx first, fallback to Helius RPC
-    // Bundle step removed (Jito sendBundle can't decode v0 w/ ALTs)
     acquire_rate_limit().await;
     let sig = match send_transaction_jito(tx_b64.clone()).await {
         Ok(s) => s,
@@ -443,9 +450,14 @@ pub async fn execute_marginfi_liquidation(
 
     tracing::info!("  Submitted: {}", sig);
 
-    // Wait for confirmation (60s timeout)
-    let confirmed = confirm_transaction(&sig).await?;
-    tracing::info!("  Confirmed: {}", confirmed);
+    // Fire-and-forget confirmation (don't block the pipeline)
+    let sig_clone = sig.clone();
+    tokio::spawn(async move {
+        match confirm_transaction(&sig_clone).await {
+            Ok(_) => tracing::info!("  Confirmed: {}", sig_clone),
+            Err(e) => tracing::warn!("  Confirm deferred (tx still submitted): {}", e),
+        }
+    });
 
     Ok(())
 }
@@ -533,7 +545,7 @@ pub async fn seed_accounts(
     tracing::info!("Submitting {} seed transactions...", seed_ixs.len());
 
     // Submit seed txs in batches (one tx per batch since they may not fit together)
-    let blockhash = get_recent_blockhash().await?;
+    let blockhash = get_cached_blockhash().await?;
     let blockhash_bytes = config::pubkey_from_b58(&blockhash)?;
 
     for ix in &seed_ixs {
