@@ -1,6 +1,10 @@
 FROM rust:1.85-slim-bookworm AS builder
 WORKDIR /app
-COPY . .
+COPY ./src ./src
+COPY ./Cargo.toml ./Cargo.toml
+COPY ./Cargo.lock ./Cargo.lock
+COPY ./Dockerfile ./Dockerfile
+COPY ./railway.json ./railway.json
 RUN cargo build --release --bin marginfi-liquidator
 
 FROM debian:bookworm-slim
